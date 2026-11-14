@@ -1,74 +1,56 @@
 # Honeill Media Duplicate Manager
 
-A WordPress admin plugin for cleaning up large media libraries. It finds duplicate images, repoints every reference it can find to the image you keep, and then (optionally) deletes the copies.
+Find exact and visually similar duplicate images in your WordPress media library, choose which copy to keep, repoint every reference to it, and then (optionally) delete the copies.
 
-Version 0.3.1.
+[![WordPress.org](https://img.shields.io/wordpress/plugin/v/honeill-media-duplicate-manager?label=WordPress.org)](https://wordpress.org/plugins/honeill-media-duplicate-manager/)
+![Requires WordPress 5.6+](https://img.shields.io/badge/WordPress-5.6%2B-21759b)
+![Requires PHP 7.4+](https://img.shields.io/badge/PHP-7.4%2B-777bb4)
+![License GPLv2+](https://img.shields.io/badge/license-GPLv2%2B-blue)
+
+**Install it from WordPress.org:** <https://wordpress.org/plugins/honeill-media-duplicate-manager/>
 
 ## What it does
 
-- Scans image attachments in batches, with a "Scan all remaining" button that runs to completion on its own.
-- Stores a SHA-256 hash for exact duplicate detection.
-- Stores a perceptual visual hash for likely/similar duplicate detection.
-- Groups duplicates under `Media > Duplicate Manager`.
-- Recommends a master to keep (highest usage; oldest as a tie-break).
-- Repoints common references — including all resized image URLs — before deleting copies.
+- **Exact duplicates** are found by SHA-256 hash, so matches are byte-for-byte identical. Files are hashed again at merge time, and anything that has changed since the scan is skipped.
+- **Similar images** are found with a perceptual visual hash (dHash), which catches compressed, resized or re-exported copies. Always review these by eye.
+- **You choose** one master per group and tick only the copies to delete. You can also keep the whole group, or use **Safe mode** to repoint references without deleting anything.
+- Scans run in batches. **Scan all remaining** keeps going on its own, and progress never drifts or stalls.
 
-## Exact vs similar
+## References it repoints
 
-Exact duplicates share the same `hash_file('sha256', $path)`, so the files are byte-for-byte identical.
+Every generated size (`-300x200`, etc.) and the original of a "scaled" upload are covered, in absolute, scheme-relative, root-relative and JSON-escaped URL forms:
 
-Similar images are matched by visual-hash distance and are useful for finding compressed, resized, or re-exported versions of the same picture. **Always review similar matches manually before deleting.**
+- Image URLs and `wp-image-{ID}` classes in post content and in post, term and user meta and options. This includes page-builder data that stores URLs.
+- Block editor image, cover, media & text and gallery blocks (their `id`, `mediaId` and `ids` attributes)
+- `[gallery ids="…"]` shortcodes
+- Featured images, WooCommerce product galleries and category images
+- Site icon, site logo, custom logo and header image
+- ACF image, gallery and file fields, including repeater and flexible content sub-fields and options pages
 
-## Choosing what to keep (new in 0.2.0)
+Plain numbers are only changed where they are known to be image references. Prices, counts, settings and other shortcodes' `ids` are never touched.
 
-Each group now works like this:
+**Known limits:** IDs stored only as numbers inside page-builder JSON are not rewritten, and some builders cache rendered output that needs regenerating. Test on staging, with a full backup, before merging on production.
 
-- Pick exactly one **master** to keep (radio). The recommended one is preselected.
-- Tick **only** the copies you want deleted. The master's delete box is disabled, so you can never tick "keep" and "delete" on the same image.
-- Anything you leave un-ticked is kept and untouched — so you can keep **all** or just **some** versions.
-- "Tick all other copies" / "Clear ticks" help with large groups.
-- "Keep all — these are not duplicates" dismisses a group so it stops appearing. You can restore dismissed groups from the Settings tab.
+## Usage
 
-A confirmation dialog shows how many files will be affected before anything is deleted.
+1. Go to **Media → Honeill Duplicate Manager**.
+2. Run the Exact Duplicate scan to completion.
+3. For each group, pick the master, tick the copies to delete, and merge.
+4. Run the Similar Image scan and review matches manually.
 
-## References checked / replaced
+## Development
 
-The merge action checks common places including:
+This repository mirrors the plugin as published on WordPress.org (`trunk` and tags in [plugins.svn.wordpress.org](https://plugins.svn.wordpress.org/honeill-media-duplicate-manager/)). There is no build step: the plugin is plain PHP, CSS and JS.
 
-- Post content image URLs, **including every generated size** (`-300x200`, etc.).
-- Absolute, scheme-relative (`//site/...`), root-relative (`/wp-content/...`) and JSON escaped-slash (`\/`) URL forms — covers most page builders that store image URLs.
-- `wp-image-{ID}` classes.
-- Gallery shortcode `ids`.
-- Featured image meta (`_thumbnail_id`).
-- WooCommerce `_product_image_gallery`.
-- Serialized post meta, term meta, user meta, and options.
+```
+honeill-media-duplicate-manager.php   main plugin file
+uninstall.php                         cleanup when the plugin is deleted
+assets/admin.css, assets/admin.js     admin screen
+readme.txt                            WordPress.org readme (changelog lives here)
+```
 
-### Known limits
+## License
 
-Reference replacement is best-effort. It rewrites image **URLs** inside builder data (Elementor, Divi, etc.), but image references stored purely as a numeric **ID inside JSON** are not rewritten, and some builders cache rendered output separately (you may need to regenerate their CSS/cache). Always test on staging first.
+GPLv2 or later. See [LICENSE](LICENSE).
 
-## Settings
-
-- **Visual match strictness** — lower is stricter (default 6).
-- **Scan batch size** — lower it if scans time out on large images or slow hosts.
-- **When deleting duplicates** — permanently delete (default), or **safe mode** that only repoints references and leaves the files for you to delete later.
-- **Deep usage scan** — also count usage in options, user meta and term meta (more accurate "recommended master", slower on big sites).
-
-## Recommended workflow
-
-1. Install on staging first.
-2. Back up the database and the uploads folder.
-3. Run the exact scan to completion.
-4. Review a group, pick the master, tick the copies to delete, and merge.
-5. Check the affected pages/products.
-6. Continue, then run the similar scan and review manually.
-
-## Performance notes
-
-- Scan progress is tracked by what has actually been hashed (not a positional offset), so it never drifts or stalls — un-hashable files (e.g. SVG) are marked skipped.
-- Similar grouping collapses identical hashes first, then uses union-find for correct transitive clustering. Very large libraries are capped per pass with an on-screen notice.
-- "Used in" counts are cached for an hour per attachment.
-
-## Uninstall
-
-Deleting the plugin removes its options, cached counts, and all `_honeill_*` attachment meta.
+**Disclaimer:** use at your own risk. Always keep a current backup of your database and uploads.

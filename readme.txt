@@ -2,9 +2,9 @@
 Contributors: honeill
 Tags: media, duplicates, images, media library, cleanup
 Requires at least: 5.6
-Tested up to: 7.0
+Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.4.0
+Stable tag: 0.4.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -26,7 +26,7 @@ You stay in control of every deletion:
 * "Keep all" dismisses a group you have decided are not duplicates.
 * A confirmation dialog shows how many files will be affected before anything is deleted.
 
-Before deleting, the plugin repoints common references, including every generated image size (`-300x200`, etc.), in post content, featured images, gallery shortcodes, WooCommerce product galleries, ACF fields (image, gallery, repeater and flexible content sub-fields, and options pages), and serialized post/term/user meta and options.
+Before deleting, the plugin repoints common references, including every generated image size (`-300x200`, etc.) and the original of a "scaled" upload: image URLs and `wp-image-{ID}` classes in post content and in post/term/user meta and options, block editor image, cover, media & text and gallery blocks, gallery shortcodes, featured images, WooCommerce product galleries and category images, the site icon, site logo, custom logo and header image, and ACF image, gallery and file fields (including repeater and flexible content sub-fields, and options pages). Plain numbers are only ever changed where they are known to be image references, so prices, counts and other settings are never touched.
 
 **Always test on a staging site with a full database and uploads backup before deleting on production.** Reference replacement is best-effort; some page builders store image IDs inside JSON or cache their own rendered output and may need a manual refresh.
 
@@ -66,6 +66,17 @@ Open the Settings tab and choose "Show dismissed groups again".
 
 == Changelog ==
 
+= 0.4.1 =
+* Fixed (important): merging could overwrite unrelated values that happened to equal the duplicate's ID — prices, counts, settings, user meta, options, and other shortcodes' `ids` (e.g. WooCommerce `[products]`). Plain IDs are now only repointed where they are known to be image references: featured images, WooCommerce product galleries and category images, the site icon/logo, custom logo and header image, and ACF image, gallery and file fields.
+* Fixed: repointing `wp-image-12` no longer also changed `wp-image-123`.
+* Fixed: block editor image, cover, media & text and gallery blocks now have their attachment IDs updated as well, so they no longer show as invalid in the editor after a merge.
+* Fixed: links to the original of a "scaled" upload are repointed before that file is deleted.
+* Fixed: when two attachment records point at the same file, deleting the duplicate record no longer deletes the master's file and sizes.
+* Safety: exact duplicates are re-hashed at merge time — a file that has changed since the scan is skipped instead of deleted.
+* Fixed: an oversized or corrupt image can no longer stall the similar-image scan; fingerprints are taken from a small, uncropped generated size to save memory.
+* Improved: "Used in" counts now use exactly the same logic as the merge, so they match what gets repointed. Revisions and transients are no longer rewritten.
+* Uninstall now cleans up every site on a multisite network.
+
 = 0.4.0 =
 * Added ACF support: image, gallery, repeater and flexible content sub-fields, and options pages are repointed on merge (they were already stored as plain post meta, so this was largely already working — this release fixes the part that wasn't).
 * Fixed a caching bug where, after a merge, ACF's `get_field()` (and other cached meta reads) could keep returning the old, deleted attachment ID until the object cache was cleared elsewhere. Post, term, user and options caches are now invalidated immediately after each reference is repointed.
@@ -95,6 +106,9 @@ Open the Settings tab and choose "Show dismissed groups again".
 * Initial release: exact (SHA-256) and visual-hash duplicate detection with manual review.
 
 == Upgrade Notice ==
+
+= 0.4.1 =
+Important fix: merging could overwrite unrelated values equal to the duplicate's ID (prices, counts, settings). Update before merging again.
 
 = 0.4.0 =
 Fixes stale ACF field values immediately after a merge (a caching issue, not a data issue — recommended for anyone using ACF).

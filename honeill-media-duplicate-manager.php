@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Honeill Media Duplicate Manager
  * Description: Clean up a bloated media library in minutes. Finds exact (SHA-256) and visually similar duplicate images, lets you choose which copies to keep, and repoints every reference before deleting the rest.
- * Version: 0.4.0
+ * Version: 0.4.1
  * Author: Hayden O'Neill
  * License: GPLv2 or later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -24,7 +24,7 @@ if (!defined('ABSPATH')) {
 
 final class Honeill_Media_Duplicate_Manager
 {
-    public const VERSION = '0.4.0';
+    public const VERSION = '0.4.1';
 
     private const SHA_META = '_honeill_sha256';
     private const VISUAL_META = '_honeill_visual_hash';
@@ -456,15 +456,18 @@ final class Honeill_Media_Duplicate_Manager
         $deadline = time() + self::SCAN_TIME_BUDGET;
 
         foreach ($ids as $attachment_id) {
-            $file = get_attached_file($attachment_id);
-            $hash = ($file && is_readable($file)) ? self::create_visual_hash($file) : null;
+            // Mark skipped BEFORE decoding: if an oversized or corrupt image kills the request,
+            // the next batch moves past it instead of retrying it forever.
+            update_post_meta($attachment_id, self::VISUAL_SKIP_META, 1);
+
+            $file = self::visual_source_file($attachment_id);
+            $hash = $file !== '' ? self::create_visual_hash($file) : null;
 
             if ($hash) {
                 update_post_meta($attachment_id, self::VISUAL_META, $hash);
-            } else {
-                // Un-hashable (SVG, corrupt, unsupported) — mark skipped so progress never stalls.
-                update_post_meta($attachment_id, self::VISUAL_SKIP_META, 1);
+                delete_post_meta($attachment_id, self::VISUAL_SKIP_META);
             }
+            // Otherwise un-hashable (SVG, corrupt, unsupported, too large) — it stays skipped.
 
             update_post_meta($attachment_id, self::SCANNED_META, current_time('mysql'));
 
@@ -574,18 +577,36 @@ final class Honeill_Media_Duplicate_Manager
 
         $delete_mode = self::get_delete_mode();
         $done = 0;
+        $keep_file = (string) get_attached_file($keep_id);
 
         foreach ($merge_ids as $old_id) {
             if (get_post_type($old_id) !== 'attachment') {
                 continue;
             }
 
+            $old_file = (string) get_attached_file($old_id);
+
+            // Stored hashes can be stale (a file replaced since the scan). Exact groups are only
+            // merged when the files on disk are still byte-for-byte identical right now.
+            if ($mode !== 'similar' && !self::files_still_identical($keep_id, $keep_file, $old_id, $old_file)) {
+                continue;
+            }
+
             self::replace_attachment_references($old_id, $keep_id);
 
             if ($delete_mode === 'delete') {
+                // Two attachment records can point at the very same file (e.g. after an import).
+                // Detach the duplicate record from it first so deleting it can't remove the
+                // master's file or its generated sizes.
+                if ($old_file !== '' && $keep_file !== '' && wp_normalize_path($old_file) === wp_normalize_path($keep_file)) {
+                    delete_post_meta($old_id, '_wp_attached_file');
+                    delete_post_meta($old_id, '_wp_attachment_metadata');
+                    delete_post_meta($old_id, '_wp_attachment_backup_sizes');
+                }
                 wp_delete_attachment($old_id, true);
             }
 
+            delete_transient('honeill_usage_' . $old_id);
             $done++;
         }
 
@@ -597,6 +618,25 @@ final class Honeill_Media_Duplicate_Manager
             'honeill_count' => $done,
         )));
         exit;
+    }
+
+    /** Re-hash both files now; refresh the stored hash of any file that has changed since the scan. */
+    private static function files_still_identical(int $keep_id, string $keep_file, int $old_id, string $old_file): bool
+    {
+        if ($keep_file === '' || $old_file === '' || !is_readable($keep_file) || !is_readable($old_file)) {
+            return false;
+        }
+
+        $keep_hash = (string) hash_file('sha256', $keep_file);
+        $old_hash = (string) hash_file('sha256', $old_file);
+
+        foreach (array($keep_id => $keep_hash, $old_id => $old_hash) as $id => $hash) {
+            if ($hash !== '' && $hash !== (string) get_post_meta($id, self::SHA_META, true)) {
+                update_post_meta($id, self::SHA_META, $hash);
+            }
+        }
+
+        return $keep_hash !== '' && $keep_hash === $old_hash;
     }
 
     /**
@@ -634,16 +674,26 @@ final class Honeill_Media_Duplicate_Manager
         }));
     }
 
-    private static function replace_attachment_references(int $old_id, int $new_id): void
+    /**
+     * Repoint (or, with $dry_run, just count) every reference to $old_id.
+     * Pass $new_id = 0 with $dry_run to count references without a target.
+     *
+     * @return int Number of rows (posts and meta/option rows) that reference $old_id.
+     */
+    private static function replace_attachment_references(int $old_id, int $new_id, bool $dry_run = false, bool $posts_only = false): int
     {
         $url_map = self::build_url_map($old_id, $new_id);
         $path_seed = self::path_seed($old_id);
 
-        self::replace_in_posts($old_id, $new_id, $url_map, $path_seed);
+        $count = self::replace_in_posts($old_id, $new_id, $url_map, $path_seed, $dry_run);
 
-        foreach (self::meta_tables() as $t) {
-            self::replace_in_meta_table($t[0], $t[1], $t[2], $t[3], $t[4], $old_id, $new_id, $url_map, $path_seed);
+        if (!$posts_only) {
+            foreach (self::meta_tables() as $t) {
+                $count += self::replace_in_meta_table($t[0], $t[1], $t[2], $t[3], $t[4], $old_id, $new_id, $url_map, $path_seed, $dry_run);
+            }
         }
+
+        return $count;
     }
 
     /**
@@ -701,45 +751,60 @@ final class Honeill_Media_Duplicate_Manager
         } elseif ($table === $wpdb->options) {
             wp_cache_delete($row_key, 'options');
             wp_cache_delete('alloptions', 'options');
+            wp_cache_delete('notoptions', 'options');
         }
     }
 
-    private static function replace_in_posts(int $old_id, int $new_id, array $url_map, string $path_seed): void
+    private static function replace_in_posts(int $old_id, int $new_id, array $url_map, string $path_seed, bool $dry_run = false): int
     {
         global $wpdb;
 
         // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Bulk content rewrite during a one-off merge; values are prepared and post caches are cleared.
-        $like_path = $path_seed !== '' ? '%' . $wpdb->esc_like($path_seed) . '%' : '';
-        $like_path_esc = $path_seed !== '' ? '%' . $wpdb->esc_like(str_replace('/', '\\/', $path_seed)) . '%' : '';
+        $like_path = $path_seed !== '' ? '%' . $wpdb->esc_like($path_seed) . '%' : '\0never\0';
+        $like_path_esc = $path_seed !== '' ? '%' . $wpdb->esc_like(str_replace('/', '\\/', $path_seed)) . '%' : '\0never\0';
         $like_class = '%' . $wpdb->esc_like('wp-image-' . $old_id) . '%';
+        $like_block = '%' . $wpdb->esc_like(':' . $old_id) . '%';
 
+        // Revisions are history, not live content — leave them untouched.
         $rows = $wpdb->get_results(
             $wpdb->prepare(
-                "SELECT ID, post_content FROM {$wpdb->posts} WHERE post_content LIKE %s OR post_content LIKE %s OR post_content LIKE %s",
-                $like_path ?: '\0never\0',
-                $like_path_esc ?: '\0never\0',
-                $like_class
+                "SELECT ID, post_content FROM {$wpdb->posts}
+                WHERE post_type <> 'revision'
+                    AND (post_content LIKE %s OR post_content LIKE %s OR post_content LIKE %s OR (post_content LIKE %s AND post_content LIKE %s))",
+                $like_path,
+                $like_path_esc,
+                $like_class,
+                '%' . $wpdb->esc_like('<!-- wp:') . '%',
+                $like_block
             )
         );
 
+        $count = 0;
         foreach ($rows as $row) {
             $content = self::replace_in_string((string) $row->post_content, $url_map, $old_id, $new_id);
 
-            if ($content !== $row->post_content) {
+            if ($content === $row->post_content) {
+                continue;
+            }
+
+            $count++;
+            if (!$dry_run) {
                 $wpdb->update($wpdb->posts, array('post_content' => $content), array('ID' => (int) $row->ID));
                 clean_post_cache((int) $row->ID);
             }
         }
         // phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+
+        return $count;
     }
 
-    private static function replace_in_meta_table(string $table, string $id_column, string $key_column, string $value_column, string $owner_column, int $old_id, int $new_id, array $url_map, string $path_seed): void
+    private static function replace_in_meta_table(string $table, string $id_column, string $key_column, string $value_column, string $owner_column, int $old_id, int $new_id, array $url_map, string $path_seed, bool $dry_run = false): int
     {
         global $wpdb;
 
         // Defence in depth: only ever operate on the fixed allowlist of core tables/columns.
         if (!self::is_allowed_meta_table($table, $id_column, $key_column, $value_column, $owner_column)) {
-            return;
+            return 0;
         }
 
         $like_path = $path_seed !== '' ? '%' . $wpdb->esc_like($path_seed) . '%' : '\0never\0';
@@ -747,38 +812,46 @@ final class Honeill_Media_Duplicate_Manager
         $owner_select = $owner_column !== '' ? "{$owner_column} AS owner_id" : 'NULL AS owner_id';
 
         // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $table/$id_column/$key_column/$value_column/$owner_select come only from the is_allowed_meta_table() allowlist above (not user input); all values use prepared placeholders.
+        // Candidate rows only: whether a bare ID is really an attachment reference is decided per row below.
         $rows = $wpdb->get_results(
             $wpdb->prepare(
                 "SELECT {$id_column} AS row_id, {$key_column} AS row_key, {$value_column} AS row_value, {$owner_select}
                 FROM {$table}
-                WHERE {$value_column} = %s
-                    OR {$value_column} LIKE %s
-                    OR {$value_column} LIKE %s
-                    OR {$value_column} LIKE %s
-                    OR {$value_column} LIKE %s
-                    OR ({$key_column} = '_product_image_gallery' AND {$value_column} LIKE %s)",
+                WHERE {$key_column} NOT LIKE %s
+                    AND (
+                        {$value_column} = %s
+                        OR {$value_column} LIKE %s
+                        OR {$value_column} LIKE %s
+                        OR {$value_column} LIKE %s
+                        OR {$value_column} LIKE %s
+                        OR {$value_column} LIKE %s
+                        OR ({$key_column} = '_product_image_gallery' AND {$value_column} LIKE %s)
+                    )",
+                $wpdb->esc_like('_honeill_') . '%',
                 (string) $old_id,
                 '%i:' . $old_id . ';%',
                 '%:"' . $old_id . '";%',
                 $like_path,
                 $like_path_esc,
+                '%' . $wpdb->esc_like('wp-image-' . $old_id) . '%',
                 '%' . $wpdb->esc_like((string) $old_id) . '%'
             )
         );
 
+        $count = 0;
         foreach ($rows as $row) {
-            // Never rewrite our own bookkeeping meta.
-            if (strpos((string) $row->row_key, '_honeill_') === 0) {
+            $key = (string) $row->row_key;
+            $owner_id = $row->owner_id !== null ? (int) $row->owner_id : null;
+
+            // Transients are disposable caches — rewriting them is pointless.
+            if ($table === $wpdb->options && (strpos($key, '_transient_') === 0 || strpos($key, '_site_transient_') === 0)) {
                 continue;
             }
 
             $original = (string) $row->row_value;
             $value = maybe_unserialize($original);
-            $new_value = self::replace_in_value($value, $url_map, $old_id, $new_id);
-
-            if ((string) $row->row_key === '_product_image_gallery' && is_string($new_value)) {
-                $new_value = self::replace_csv_id_string($new_value, $old_id, $new_id);
-            }
+            $mode = self::id_reference_mode($table, $key, $owner_id);
+            $new_value = self::replace_in_value($value, $url_map, $old_id, $new_id, $mode);
 
             // Compare the final stored form against the raw DB value. This is correct even
             // for object-valued meta, where replace_in_value mutates in place (=== would miss it).
@@ -788,41 +861,150 @@ final class Honeill_Media_Duplicate_Manager
                 continue;
             }
 
-            $wpdb->update($table, array($value_column => $stored), array($id_column => (int) $row->row_id));
-
-            self::invalidate_meta_cache($table, $row->owner_id !== null ? (int) $row->owner_id : null, (string) $row->row_key);
+            $count++;
+            if (!$dry_run) {
+                $wpdb->update($table, array($value_column => $stored), array($id_column => (int) $row->row_id));
+                self::invalidate_meta_cache($table, $owner_id, $key);
+            }
         }
         // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+
+        return $count;
     }
 
-    private static function replace_in_value($value, array $url_map, int $old_id, int $new_id)
+    /**
+     * Whether a meta/option row stores attachment IDs (and how). Bare numbers are only ever
+     * rewritten for these known keys — anywhere else "42" may be a price, a count or a user ID.
+     *
+     * @return string 'none' | 'id' (single ID, or a list of IDs for ACF galleries) | 'csv' | 'theme_mods'
+     */
+    private static function id_reference_mode(string $table, string $key, ?int $owner_id): string
+    {
+        global $wpdb;
+
+        if ($table === $wpdb->postmeta) {
+            if ($key === '_thumbnail_id') {
+                return 'id';
+            }
+            if ($key === '_product_image_gallery') {
+                return 'csv';
+            }
+            $reference = $owner_id ? get_post_meta($owner_id, '_' . $key, true) : '';
+        } elseif ($table === $wpdb->termmeta) {
+            if ($key === 'thumbnail_id') {
+                return 'id'; // WooCommerce category images.
+            }
+            $reference = $owner_id ? get_term_meta($owner_id, '_' . $key, true) : '';
+        } elseif ($table === $wpdb->usermeta) {
+            $reference = $owner_id ? get_user_meta($owner_id, '_' . $key, true) : '';
+        } elseif ($table === $wpdb->options) {
+            if ($key === 'site_icon' || $key === 'site_logo') {
+                return 'id';
+            }
+            if (strpos($key, 'theme_mods_') === 0) {
+                return 'theme_mods';
+            }
+            $reference = get_option('_' . $key, '');
+        } else {
+            return 'none';
+        }
+
+        return self::is_acf_attachment_field($reference) ? 'id' : 'none';
+    }
+
+    /** True when $reference is the key of an ACF image, gallery or file field (ACF stores it in the "_{name}" row). */
+    private static function is_acf_attachment_field($reference): bool
+    {
+        static $memo = array();
+
+        if (!is_string($reference) || strpos($reference, 'field_') !== 0 || !function_exists('acf_get_field')) {
+            return false;
+        }
+
+        if (!isset($memo[$reference])) {
+            $field = acf_get_field($reference);
+            $memo[$reference] = is_array($field) && isset($field['type']) && in_array($field['type'], array('image', 'gallery', 'file'), true);
+        }
+
+        return $memo[$reference];
+    }
+
+    private static function replace_in_value($value, array $url_map, int $old_id, int $new_id, string $mode = 'none')
+    {
+        if ($mode === 'id') {
+            if (self::is_id($value, $old_id)) {
+                return is_int($value) ? $new_id : (string) $new_id;
+            }
+            if (is_array($value) && self::is_id_list($value)) {
+                $list = array();
+                foreach ($value as $item) {
+                    $item = self::is_id($item, $old_id) ? (is_int($item) ? $new_id : (string) $new_id) : $item;
+                    if (!in_array($item, $list, false)) {
+                        $list[] = $item; // a gallery holding both copies keeps the master once
+                    }
+                }
+                return $list;
+            }
+        } elseif ($mode === 'csv' && is_string($value)) {
+            return self::replace_csv_id_string($value, $old_id, $new_id);
+        } elseif ($mode === 'theme_mods' && is_array($value)) {
+            if (isset($value['custom_logo']) && self::is_id($value['custom_logo'], $old_id)) {
+                $value['custom_logo'] = is_int($value['custom_logo']) ? $new_id : (string) $new_id;
+            }
+            if (isset($value['header_image_data'])) {
+                $header = $value['header_image_data'];
+                if (is_object($header) && isset($header->attachment_id) && self::is_id($header->attachment_id, $old_id)) {
+                    $header->attachment_id = $new_id;
+                } elseif (is_array($header) && isset($header['attachment_id']) && self::is_id($header['attachment_id'], $old_id)) {
+                    $value['header_image_data']['attachment_id'] = $new_id;
+                }
+            }
+            // URLs inside theme mods (header image, background) are handled below.
+        }
+
+        return self::replace_urls_in_value($value, $url_map, $old_id, $new_id);
+    }
+
+    /** Recursively rewrite URLs and image markup in every string inside $value. Never touches bare numbers. */
+    private static function replace_urls_in_value($value, array $url_map, int $old_id, int $new_id)
     {
         if (is_array($value)) {
             foreach ($value as $key => $item) {
-                $value[$key] = self::replace_in_value($item, $url_map, $old_id, $new_id);
+                $value[$key] = self::replace_urls_in_value($item, $url_map, $old_id, $new_id);
             }
             return $value;
         }
 
         if (is_object($value)) {
+            if ($value instanceof __PHP_Incomplete_Class) {
+                return $value; // class not loaded — leave it exactly as stored
+            }
             foreach (get_object_vars($value) as $key => $item) {
-                $value->{$key} = self::replace_in_value($item, $url_map, $old_id, $new_id);
+                $value->{$key} = self::replace_urls_in_value($item, $url_map, $old_id, $new_id);
             }
             return $value;
         }
 
-        if (is_int($value) && $value === $old_id) {
-            return $new_id;
-        }
-
         if (is_string($value)) {
-            if ($value === (string) $old_id) {
-                return (string) $new_id;
-            }
             return self::replace_in_string($value, $url_map, $old_id, $new_id);
         }
 
         return $value;
+    }
+
+    private static function is_id($value, int $id): bool
+    {
+        return (is_int($value) && $value === $id) || (is_string($value) && $value === (string) $id);
+    }
+
+    private static function is_id_list(array $value): bool
+    {
+        foreach ($value as $item) {
+            if (!is_int($item) && !(is_string($item) && ctype_digit($item))) {
+                return false;
+            }
+        }
+        return $value !== array() && array_keys($value) === range(0, count($value) - 1);
     }
 
     private static function replace_in_string(string $value, array $url_map, int $old_id, int $new_id): string
@@ -833,8 +1015,26 @@ final class Honeill_Media_Duplicate_Manager
             $value = strtr($value, $url_map);
         }
 
-        $value = str_replace('wp-image-' . $old_id, 'wp-image-' . $new_id, $value);
-        $value = preg_replace_callback('/\bids=(["\'])([^"\']*)\1/', self::replace_gallery_ids_callback($old_id, $new_id), $value);
+        // Exact class only: "wp-image-12" must never match inside "wp-image-123".
+        $value = (string) preg_replace('/\bwp-image-' . $old_id . '(?!\d)/', 'wp-image-' . $new_id, $value);
+
+        // [gallery ids="..."] only — other shortcodes' "ids" (e.g. WooCommerce products) are not images.
+        $value = (string) preg_replace_callback('/\[gallery\b[^\]]*\]/i', static function (array $m) use ($old_id, $new_id): string {
+            return (string) preg_replace_callback('/\bids=(["\'])([^"\']*)\1/', self::replace_gallery_ids_callback($old_id, $new_id), $m[0]);
+        }, $value);
+
+        // Block editor attributes, so the block still validates against its new wp-image-{id} markup.
+        $value = (string) preg_replace_callback('/<!--\s+wp:(?:core\/)?(image|cover|media-text|gallery)\s+(\{.*?\})\s+(\/)?-->/s', static function (array $m) use ($old_id, $new_id): string {
+            $json = (string) preg_replace('/"(id|mediaId)":' . $old_id . '(?!\d)/', '"$1":' . $new_id, $m[2]);
+            $json = (string) preg_replace_callback('/"ids":\[([0-9,\s]*)\]/', static function (array $ids) use ($old_id, $new_id): string {
+                $list = array_map('trim', explode(',', $ids[1]));
+                $list = array_map(static function (string $id) use ($old_id, $new_id): string {
+                    return $id === (string) $old_id ? (string) $new_id : $id;
+                }, $list);
+                return '"ids":[' . implode(',', array_values(array_unique($list))) . ']';
+            }, $json);
+            return str_replace($m[2], $json, $m[0]);
+        }, $value);
 
         return $value;
     }
@@ -865,7 +1065,7 @@ final class Honeill_Media_Duplicate_Manager
                 $ids
             );
 
-            return 'ids=' . $matches[1] . implode(',', $ids) . $matches[1];
+            return 'ids=' . $matches[1] . implode(',', array_values(array_unique($ids))) . $matches[1];
         };
     }
 
@@ -879,7 +1079,8 @@ final class Honeill_Media_Duplicate_Manager
     private static function build_url_map(int $old_id, int $new_id): array
     {
         $old_full = wp_get_attachment_url($old_id);
-        $new_full = wp_get_attachment_url($new_id);
+        // Counting only (no target yet): map every old URL to a sentinel so a change is detectable.
+        $new_full = $new_id ? wp_get_attachment_url($new_id) : "\0";
 
         if (!$old_full || !$new_full) {
             return array();
@@ -889,9 +1090,9 @@ final class Honeill_Media_Duplicate_Manager
         $pairs[$old_full] = $new_full;
 
         $old_meta = wp_get_attachment_metadata($old_id);
-        $new_meta = wp_get_attachment_metadata($new_id);
+        $new_meta = $new_id ? wp_get_attachment_metadata($new_id) : array();
         $old_dir = self::url_dirname($old_full);
-        $new_dir = self::url_dirname($new_full);
+        $new_dir = $new_id ? self::url_dirname($new_full) : '';
 
         if (!empty($old_meta['sizes']) && is_array($old_meta['sizes'])) {
             foreach ($old_meta['sizes'] as $size_name => $size_data) {
@@ -901,13 +1102,23 @@ final class Honeill_Media_Duplicate_Manager
                 $old_size_url = $old_dir . '/' . $size_data['file'];
 
                 // Prefer the matching size on the new image; fall back to its full file.
-                if (!empty($new_meta['sizes'][$size_name]['file'])) {
+                if ($new_id && !empty($new_meta['sizes'][$size_name]['file'])) {
                     $new_size_url = $new_dir . '/' . $new_meta['sizes'][$size_name]['file'];
                 } else {
                     $new_size_url = $new_full;
                 }
 
                 $pairs[$old_size_url] = $new_size_url;
+            }
+        }
+
+        // Large uploads are stored as "-scaled" copies; the untouched original is deleted with
+        // the attachment too, so links to it must move as well.
+        if (!empty($old_meta['original_image']) && is_string($old_meta['original_image'])) {
+            $old_original = $old_dir . '/' . $old_meta['original_image'];
+            if (!isset($pairs[$old_original])) {
+                $new_original = ($new_id && !empty($new_meta['original_image']) && is_string($new_meta['original_image'])) ? $new_dir . '/' . $new_meta['original_image'] : $new_full;
+                $pairs[$old_original] = $new_original;
             }
         }
 
@@ -918,7 +1129,7 @@ final class Honeill_Media_Duplicate_Manager
                 continue;
             }
             foreach (self::url_variants($old_url) as $variant => $old_variant) {
-                $new_variant = self::url_variant($new_url, $variant);
+                $new_variant = $new_id ? self::url_variant($new_url, $variant) : "\0";
                 if ($old_variant === '' || $new_variant === '' || $old_variant === $new_variant) {
                     continue;
                 }
@@ -1039,93 +1250,25 @@ final class Honeill_Media_Duplicate_Manager
         }
 
         global $wpdb;
-        $seed = self::path_seed($attachment_id);
-        $like_path = $seed !== '' ? '%' . $wpdb->esc_like($seed) . '%' : '\0never\0';
-        $usage = 0;
 
-        // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Usage tally for admin UI; result is cached in a transient (see above/below).
-        // Featured image (fast, exact).
-        $usage += (int) $wpdb->get_var(
-            $wpdb->prepare(
-                "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_key = '_thumbnail_id' AND meta_value = %s",
-                (string) $attachment_id
-            )
-        );
+        // Count exactly what a merge would repoint (a dry run of the same logic), so the
+        // "Used in" figure and the recommended master never disagree with what gets rewritten.
+        $usage = self::replace_attachment_references($attachment_id, 0, true, !self::is_deep_usage());
 
-        // Post content references.
-        $usage += (int) $wpdb->get_var(
-            $wpdb->prepare(
-                "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_content LIKE %s OR post_content LIKE %s",
-                $like_path,
-                '%' . $wpdb->esc_like('wp-image-' . $attachment_id) . '%'
-            )
-        );
-
-        if (self::is_deep_usage()) {
-            $usage += self::count_value_usage($wpdb->postmeta, 'meta_value', 'meta_key', $attachment_id, $seed);
-            $usage += self::count_value_usage($wpdb->options, 'option_value', 'option_name', $attachment_id, $seed);
-            $usage += self::count_value_usage($wpdb->termmeta, 'meta_value', 'meta_key', $attachment_id, $seed);
-            $usage += self::count_value_usage($wpdb->usermeta, 'meta_value', 'meta_key', $attachment_id, $seed);
+        if (!self::is_deep_usage()) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Usage tally for admin UI; result is cached in a transient below.
+            $usage += (int) $wpdb->get_var(
+                $wpdb->prepare(
+                    "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_key = '_thumbnail_id' AND meta_value = %s",
+                    (string) $attachment_id
+                )
+            );
         }
-        // phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
         set_transient('honeill_usage_' . $attachment_id, $usage, HOUR_IN_SECONDS);
         self::$usage_memo[$attachment_id] = $usage;
 
         return $usage;
-    }
-
-    private static function count_value_usage(string $table, string $value_column, string $key_column, int $attachment_id, string $seed): int
-    {
-        global $wpdb;
-
-        // Defence in depth: identifiers must match the fixed allowlist, never arbitrary input.
-        if (!self::is_allowed_meta_table_value($table, $value_column, $key_column)) {
-            return 0;
-        }
-
-        $like_path = $seed !== '' ? '%' . $wpdb->esc_like($seed) . '%' : '\0never\0';
-
-        // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $table/$value_column/$key_column come only from the allowlist above; all values use prepared placeholders.
-        $count = (int) $wpdb->get_var(
-            $wpdb->prepare(
-                "SELECT COUNT(*) FROM {$table}
-                WHERE {$key_column} NOT LIKE %s
-                    AND (
-                        {$value_column} = %s
-                        OR {$value_column} LIKE %s
-                        OR {$value_column} LIKE %s
-                        OR {$value_column} LIKE %s
-                    )",
-                $wpdb->esc_like('_honeill_') . '%',
-                (string) $attachment_id,
-                '%i:' . $attachment_id . ';%',
-                '%:"' . $attachment_id . '";%',
-                $like_path
-            )
-        );
-        // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
-
-        return $count;
-    }
-
-    private static function is_allowed_meta_table_value(string $table, string $value_column, string $key_column): bool
-    {
-        global $wpdb;
-
-        $allowed = array(
-            array($wpdb->postmeta, 'meta_value', 'meta_key'),
-            array($wpdb->options, 'option_value', 'option_name'),
-            array($wpdb->termmeta, 'meta_value', 'meta_key'),
-            array($wpdb->usermeta, 'meta_value', 'meta_key'),
-        );
-
-        foreach ($allowed as $a) {
-            if ($a[0] === $table && $a[1] === $value_column && $a[2] === $key_column) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static function get_exact_duplicate_groups(): array
@@ -1271,6 +1414,51 @@ final class Honeill_Media_Duplicate_Manager
      * Visual hashing (dHash) + distance
      * ------------------------------------------------------------------- */
 
+    /** Pixel ceiling for decoding an image in memory (a 50 MP truecolor image needs ~200 MB in GD). */
+    private const MAX_VISUAL_PIXELS = 50000000;
+
+    /**
+     * The file to fingerprint: the smallest generated size with the original's aspect ratio
+     * (never a cropped thumbnail, which would hash a different picture), else the full file.
+     */
+    private static function visual_source_file(int $attachment_id): string
+    {
+        $file = (string) get_attached_file($attachment_id);
+        if ($file === '' || !is_readable($file)) {
+            return '';
+        }
+
+        $meta = wp_get_attachment_metadata($attachment_id);
+        if (!empty($meta['width']) && !empty($meta['height']) && !empty($meta['sizes']) && is_array($meta['sizes'])) {
+            $ratio = $meta['width'] / $meta['height'];
+            $best = null;
+            foreach ($meta['sizes'] as $size) {
+                if (empty($size['file']) || empty($size['width']) || empty($size['height']) || $size['width'] < 64) {
+                    continue;
+                }
+                if (abs(($size['width'] / $size['height']) - $ratio) > $ratio * 0.02) {
+                    continue;
+                }
+                if ($best === null || $size['width'] < $best['width']) {
+                    $best = $size;
+                }
+            }
+            if ($best !== null) {
+                $candidate = path_join(dirname($file), wp_basename($best['file']));
+                if (is_readable($candidate)) {
+                    return $candidate;
+                }
+            }
+        }
+
+        $dims = @getimagesize($file); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- unreadable/unsupported files simply aren't hashed
+        if (is_array($dims) && ((int) $dims[0] * (int) $dims[1]) > self::MAX_VISUAL_PIXELS) {
+            return '';
+        }
+
+        return $file;
+    }
+
     private static function create_visual_hash(string $file): ?string
     {
         if (!function_exists('imagecreatetruecolor')) {
@@ -1314,16 +1502,16 @@ final class Honeill_Media_Duplicate_Manager
         $mime = isset($type['type']) ? $type['type'] : '';
 
         if ($mime === 'image/jpeg') {
-            return @imagecreatefromjpeg($file);
+            return @imagecreatefromjpeg($file); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- corrupt/unsupported files return false; GD's warning adds nothing.
         }
         if ($mime === 'image/png') {
-            return @imagecreatefrompng($file);
+            return @imagecreatefrompng($file); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- corrupt/unsupported files return false; GD's warning adds nothing.
         }
         if ($mime === 'image/gif') {
-            return @imagecreatefromgif($file);
+            return @imagecreatefromgif($file); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- corrupt/unsupported files return false; GD's warning adds nothing.
         }
         if ($mime === 'image/webp' && function_exists('imagecreatefromwebp')) {
-            return @imagecreatefromwebp($file);
+            return @imagecreatefromwebp($file); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- corrupt/unsupported files return false; GD's warning adds nothing.
         }
 
         return null;
